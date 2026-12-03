@@ -43,12 +43,16 @@ internal object XhsStateParser {
         val images = imageList.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
             val raw = displayUrlOf(obj) ?: return@mapNotNull null
+            val fileId = obj.stringOrNull("fileId")
 
             ResolvedImage(
-                // 新结构给的是明文 http，OkHttp 在 Android 上会拒绝；
-                // 实测换 https 后同路径同后缀仍返回 200，所以统一升级。
-                displayUrl = httpsify(raw),
-                originalCandidates = originalCandidates(raw, obj.stringOrNull("fileId")),
+                // 预览也走源图链，不用平台下发的展示地址。
+                // 展示地址（rednotecdn 的 `!rnh5jpg`、webpic 的 `!nd_dft_*` 这类处理规格）是
+                // 服务端叠了「小红书」水印的版本，只在预览里出现会让人以为素材提下来就是脏图。
+                // 源图链实测 bd/hw/ci 三个节点返回同一份无水印原图；拿不到 fileId 时才退回展示地址
+                // （新结构给的是明文 http，OkHttp 在 Android 上会拒绝，所以要统一升级 https）。
+                displayUrl = sourceUrl(raw, fileId) ?: httpsify(raw),
+                originalCandidates = originalCandidates(raw, fileId),
                 width = obj["width"]?.let { (it as? JsonPrimitive)?.intOrNull },
                 height = obj["height"]?.let { (it as? JsonPrimitive)?.intOrNull },
             )
@@ -195,25 +199,37 @@ internal object XhsStateParser {
     }
 
     /**
-     * 从展示地址还原无压缩原图。
+     * 从展示地址还原源图地址。
      *
-     * 新结构直接把文件名放在 `fileId` 里，直接用；旧结构没有这个字段，
-     * 从展示地址里抠——展示地址形如：
-     *   https://sns-webpic-qc.xhscdn.com/202511292028/<hash>/1040g00830t2...!nd_dft_wlteh_webp_3
-     * `!` 后面是 CDN 的图片处理指令（缩放 + 降质 + 转 webp），`?` 后面是查询参数，
-     * 两者都不是文件名的一部分，必须切掉。
+     * 平台给的是「展示规格」——形如：
+     *   https://sns-web-i10.rednotecdn.com/202611212212/<hash>/1040g2sg...!rnh5jpg
+     * `!` 后面是 CDN 的图片处理指令（缩放 + 降质 + 转 webp，同时叠「小红书」水印），
+     * `?` 后面是查询参数，两者都不是文件名的一部分，必须切掉。
      *
-     * 返回多个候选域名按顺序试——单节点 403 是常态。
+     * 切出文件名再拼源图域名，拿到的就是作者上传的那份原图——实测无水印。
      */
+    private fun sourceUrl(rawUrl: String, fileId: String?): String? =
+        fileToken(rawUrl, fileId)?.let { "$SOURCE_HOST/$it" }
+
+    /** 返回多个候选域名按顺序试——单节点 403 是常态。 */
     private fun originalCandidates(rawUrl: String, fileId: String?): List<String> {
-        val token = fileId?.takeIf { it.isNotBlank() } ?: tokenFromUrl(rawUrl)
-        if (token == null || !token.startsWith(FILE_TOKEN_PREFIX)) return listOf(httpsify(rawUrl))
+        val token = fileToken(rawUrl, fileId) ?: return listOf(httpsify(rawUrl))
         return listOf(
-            "https://sns-img-bd.xhscdn.com/$token",
+            "$SOURCE_HOST/$token",
             "https://ci.xiaohongshu.com/$token",
             "https://sns-img-hw.xhscdn.com/$token",
         )
     }
+
+    /**
+     * 源图文件名：新结构直接给在 `fileId` 里，旧结构没有这个字段、从展示地址里抠。
+     *
+     * 只认 `1040g` 开头的 token——livePhoto、极老的分享图是另一套命名，拼源图域名只会 404，
+     * 这种情况返回 null，调用方退回平台展示地址。
+     */
+    private fun fileToken(rawUrl: String, fileId: String?): String? =
+        (fileId?.takeIf { it.isNotBlank() } ?: tokenFromUrl(rawUrl))
+            ?.takeIf { it.startsWith(FILE_TOKEN_PREFIX) }
 
     private fun tokenFromUrl(url: String): String? =
         url.substringBefore('!')
@@ -231,6 +247,12 @@ internal object XhsStateParser {
         (this?.get(key) as? JsonPrimitive)?.content?.toBooleanStrictOrNull()
 
     private const val SCENE_DETAIL = "H5_DTL"
+
+    /**
+     * 源图域名。实测 bd / hw / ci 三个节点返回的是同一份无水印原图，
+     * 区别只在可用性，所以预览和下载都优先用这一个。
+     */
+    private const val SOURCE_HOST = "https://sns-img-bd.xhscdn.com"
 
     /** 小红书 CDN 上原图的文件名前缀，用来判断这个 token 值不值得拼原图域名。 */
     private const val FILE_TOKEN_PREFIX = "1040g"

@@ -13,7 +13,13 @@ data class ExtractedLink(
     val platform: Platform,
 )
 
-/** 帖子里的单张图。展示地址与原始地址分开存——展示用压缩图省流量，下载用原图。 */
+/**
+ * 帖子里的单张图。
+ *
+ * `displayUrl` 给界面预览、`originalCandidates` 给下载和送 AI，两者默认指向同一个源图地址——
+ * 小红书平台下发的展示地址是服务端叠过水印的版本，不能拿来当预览，否则用户会以为素材提下来就是脏图。
+ * 只有拿不到源图文件名时，`displayUrl` 才退回平台展示地址。
+ */
 data class ResolvedImage(
     val displayUrl: String,
     val originalCandidates: List<String>,

@@ -12,6 +12,9 @@ dist/
 .env.*
 *.local
 sk-*.txt
+# Android 本地配置：含 sdk.dir 与 SHIYING_PRESET_API_KEY，绝不入库
+local.properties
+android/local.properties
 
 # 内部素材（不上传）
 docs/面试素材-问题解决复盘.md

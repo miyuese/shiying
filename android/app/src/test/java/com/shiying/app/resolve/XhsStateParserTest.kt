@@ -66,12 +66,15 @@ class XhsStateParserTest {
     }
 
     @Test
-    fun `新版的明文 http 地址会被升级成 https`() {
+    fun `新版预览直接用无水印源图，不碰带水印的展示地址`() {
         val image = XhsStateParser.parse(modernState(modernImage), null).images.single()
 
-        assertTrue("displayUrl 应当以 https 开头，实际：${image.displayUrl}", image.displayUrl.startsWith("https://"))
-        // 后缀不能删——实测删掉 !rnh5jpg 直接 403。
-        assertTrue(image.displayUrl.endsWith("!rnh5jpg"))
+        // 平台展示地址带 `!rnh5jpg` 处理规格，服务端会叠「小红书」水印；预览必须绕开它。
+        assertEquals(
+            "https://sns-img-bd.xhscdn.com/1040g2sg327r1i7fpng705on4r4lnood7ng07ps8",
+            image.displayUrl,
+        )
+        assertEquals(image.originalUrl, image.displayUrl)
     }
 
     @Test
@@ -137,6 +140,35 @@ class XhsStateParserTest {
         assertEquals(
             "https://sns-img-bd.xhscdn.com/1040g00830t2hgqelk4005o49b2u097vri7c1ij8",
             parsed.images.single().originalCandidates.first(),
+        )
+        // 预览同样切到源图，否则旧结构的图一进预览就带水印
+        assertEquals(
+            "https://sns-img-bd.xhscdn.com/1040g00830t2hgqelk4005o49b2u097vri7c1ij8",
+            parsed.images.single().displayUrl,
+        )
+    }
+
+    @Test
+    fun `拿不到源图文件名时预览退回平台展示地址`() {
+        // livePhoto、极老分享图是另一套命名，拼源图域名只会 404，这时宁可带水印也不能白屏
+        val state = """
+            {
+              "noteData": {
+                "data": {
+                  "noteData": {
+                    "imageList": [
+                      { "url": "https://sns-web-i10.rednotecdn.com/2026/9f8e/01e6c4049f66c596001000000001916db21a13_0.jpg!nc_n_webp_mw_1" }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val image = XhsStateParser.parse(state, null).images.single()
+        assertEquals(
+            "https://sns-web-i10.rednotecdn.com/2026/9f8e/01e6c4049f66c596001000000001916db21a13_0.jpg!nc_n_webp_mw_1",
+            image.displayUrl,
         )
     }
 
