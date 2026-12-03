@@ -1,11 +1,10 @@
 package com.shiying.app.core
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import com.shiying.app.data.ai.AnalyzeClient
 import com.shiying.app.data.ai.GenerateClient
 import com.shiying.app.data.ai.GenerateRequest
-import com.shiying.app.data.ai.SuiteKind
-import com.shiying.app.data.image.GridSplitter
 import com.shiying.app.data.image.ImageProcessor
 import com.shiying.app.data.settings.SettingsRepository
 import com.shiying.app.data.store.AlbumStore
@@ -18,7 +17,6 @@ import com.shiying.app.data.store.UsageStatus
 import com.shiying.app.data.store.UsageStore
 import com.shiying.app.core.log.LogStage
 import com.shiying.app.core.log.Logger
-import com.shiying.app.resolve.Platform
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -62,20 +60,29 @@ sealed interface FaceSource {
 }
 
 /**
- * 一次操作的来源：这个请求是从哪个帖子的第几张图发起的。
+ * 一次操作的来源：这张底图是从哪来的。
  *
- * 只在「解析 → 预览 → 操作」这条链路上有值，人物卡页内部的生成/重做没有来源，
- * 也就不该产生使用记录——那个动作跟任何帖子都没关系。
+ * 两种来源：
+ * - 帖子：带平台、原帖链接、第几张图，溯源能回到那一张
+ * - 相册：图是之前生成好的成品，只有"相册"这一层；能反查到上游帖子就顺手带上链接
+ *
+ * 人物卡页内部的生成/重做没有来源，也就不该产生使用记录——那个动作跟任何帖子都没关系。
  */
 data class Origin(
-    val platform: Platform,
+    /** 平台标识：XIAOHONGSHU / INSTAGRAM / ALBUM。 */
+    val platform: String,
     val sourceUrl: String,
     val postId: String,
     val title: String? = null,
     val author: String? = null,
     val imageIndex: Int = 0,
     val imageUrl: String? = null,
-)
+) {
+    companion object {
+        /** 相册图当底图时的来源标识。 */
+        const val PLATFORM_ALBUM = "ALBUM"
+    }
+}
 
 /**
  * 一次工作台请求。
@@ -83,7 +90,7 @@ data class Origin(
  * [prompt] 的语义按 [type] 区分，不是所有类型都用它：
  * - [TaskType.REDRAW]：反推文本，就是新画面要画的内容；为空时 [TaskRunner] 会先反推一次
  * - [TaskType.CUSTOM]：用户自己写的词，为空直接报错，绝不偷偷去调反推
- * - 换脸 / 拍一套 / 人物卡：模板自足，这个字段被忽略
+ * - 换脸 / 配图 / 人物卡：模板自足，这个字段被忽略
  *   （换脸曾因共用「空了就反推」的规则，被拖进一次无谓的反推调用而整单失败）
  */
 data class WorkRequest(
@@ -94,12 +101,17 @@ data class WorkRequest(
      * 与 [face] 是两个语义：这是"要动的卡"，那是"要用谁的脸"，同时存在也不会打架。
      */
     val targetCardId: String? = null,
-    /** 人脸身份参考。换脸 / 重绘 / 自定义 / 拍一套按需带。 */
+    /** 人脸身份参考。换脸 / 重绘 / 自定义按需带；配图不带（只出生活场景）。 */
     val face: FaceSource? = null,
     val prompt: String = "",
     val aspect: String = "3:4",
-    val suitePortrait: Int = 4,
-    val suiteScene: Int = 0,
+    /**
+     * 配图张数（1~3）。
+     *
+     * 一次一张地发请求，所以这里只是"要做几次"，不是"一次出几张"——
+     * 旧的 `suitePortrait` / `suiteScene` 两个字段合并成这一个，人像批已经下线。
+     */
+    val suiteCount: Int = 3,
     /** 帖子来源。非空时这次操作会留下一条使用记录。 */
     val origin: Origin? = null,
 )
@@ -127,6 +139,9 @@ class TaskRunner(
     private val lock = Mutex()
     private val active = AtomicInteger(0)
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** 上一批用过的生活切面。只为了"下一批换个角度"，不落盘。 */
+    private var recentMoods: List<Prompts.SceneMood> = emptyList()
 
     /** 提交即返回。真正的执行在后台协程里，界面靠 [TaskStore] 订阅进度。 */
     fun submit(request: WorkRequest) {
@@ -169,7 +184,7 @@ class TaskRunner(
             UsageRecord(
                 id = "",
                 createdAt = System.currentTimeMillis(),
-                platform = origin.platform.name,
+                platform = origin.platform,
                 sourceUrl = origin.sourceUrl,
                 postId = origin.postId,
                 postTitle = origin.title,
@@ -251,54 +266,78 @@ class TaskRunner(
         saveResults(taskId, result.images, request.type.key, prompt.ifBlank { null })
     }
 
-    // ------------------------------------------------------------ 拍一套
+    // ------------------------------------------------------------ 配图
 
+    /**
+     * 配图：N 张就发 N 次请求，每次都单独出一张。
+     *
+     * 旧实现是把 2~4 张塞进一张画布再切成单张，四宫格切完每张只剩 512×512——
+     * 用户说的"画质偏低"根子在这里。改成逐张请求后，每张都是原生尺寸（按底图比例算），
+     * 代价是耗时和调用费用按张数翻倍。
+     *
+     * 逐张保存、单张失败不整批作废：等了 3 分钟却因为第 3 张失败把前 2 张也丢掉，是最差的手感。
+     */
     private suspend fun runSuite(taskId: String, request: WorkRequest) {
         val input = request.source ?: throw IllegalStateException("缺少底图")
-        tasks.progress(taskId, 6, "读取底图…")
+        tasks.progress(taskId, 4, "读取底图…")
         val sourceBytes = resolve(input) ?: throw IllegalStateException("底图下载失败")
 
-        val faces = faceOf(request.face)
+        // 输出比例跟着底图走，不再固定 3:4
+        val (width, height) = imageSize(sourceBytes)
+        val size = Constants.sizeForSource(width, height)
+        val fallbackSize = Constants.officialSizeFor(width, height)
+
+        val count = request.suiteCount.coerceIn(1, 3)
+        val moods = Prompts.SceneMood.pickMany(count, recentMoods)
+        recentMoods = moods
+        logger.info(
+            LogStage.AI, "配图开始",
+            "count" to count, "size" to size,
+            "moods" to moods.joinToString("/") { it.label },
+        )
 
         val config = settings.current()
-        val hiQuality = config.quality == "2K" || config.quality == "4K"
+        val saved = mutableListOf<ByteArray>()
+        val failures = mutableListOf<String>()
 
-        val batches = buildList {
-            if (request.suitePortrait > 0) add(SuiteKind.PORTRAIT to request.suitePortrait)
-            if (request.suiteScene > 0) add(SuiteKind.SCENE to request.suiteScene)
-        }.ifEmpty { listOf(SuiteKind.PORTRAIT to 4) }
+        moods.forEachIndexed { index, mood ->
+            val from = 8 + (80 / count) * index
+            tasks.progress(taskId, from, "生成配图 ${index + 1}/$count · ${mood.label}…")
 
-        val merged = mutableListOf<ByteArray>()
-        batches.forEachIndexed { index, (kind, count) ->
-            val from = 10 + (70 / batches.size) * index
-            val label = if (kind == SuiteKind.PORTRAIT) "人像" else "配图"
-            tasks.progress(taskId, from, "生成$label（${index + 1}/${batches.size}）…")
-
-            val result = generator.generate(
-                GenerateRequest(
-                    // 拍一套的提示词是 suitePortrait/suiteScene 两套模板，跟反推文本无关
-                    prompt = "",
-                    type = TaskType.SUITE,
-                    source = listOf(sourceBytes),
-                    // 配图批不带人脸参考：带了静物格里会冒出那个人
-                    faces = if (kind == SuiteKind.SCENE) emptyList() else faces,
-                    aspectRatio = Constants.suiteAspect(count),
-                    quality = config.quality,
-                    suiteBatch = kind,
-                    suiteCount = count,
-                    sizeOverride = if (hiQuality) null else Constants.suiteSize(count),
-                ),
-            ) { percent, text ->
-                val mapped = from + ((70 / batches.size) * percent / 100)
-                tasks.progress(taskId, mapped, text?.let { "$label ${index + 1}/${batches.size} · $it" })
+            runCatching {
+                generator.generate(
+                    GenerateRequest(
+                        // 配图模板自带画面指令，不收反推文本
+                        prompt = "",
+                        type = TaskType.SUITE,
+                        source = listOf(sourceBytes),
+                        // 不带人脸参考：带了人物卡的脸，静物画面里会冒出那个人
+                        faces = emptyList(),
+                        quality = config.quality,
+                        suiteMood = mood,
+                        sizeOverride = size,
+                        fallbackSize = fallbackSize,
+                    ),
+                ) { percent, text ->
+                    val mapped = from + ((80 / count) * percent / 100)
+                    tasks.progress(taskId, mapped, text?.let { "配图 ${index + 1}/$count · ${mood.label} · $it" })
+                }.images.firstOrNull()?.let { saved += it }
+            }.onFailure {
+                failures += it.message ?: "未知错误"
+                logger.warn(
+                    LogStage.AI, "配图单张失败",
+                    "index" to index + 1, "reason" to (it.message ?: "-"),
+                )
             }
-
-            // 一张拼图 → 切成 count 张（1 张不切、2 张左右、4 张四宫格）
-            result.images.forEach { merged += GridSplitter.split(it, count) }
         }
 
-        tasks.progress(taskId, 88, "保存结果…")
-        saveResults(taskId, merged, TaskType.SUITE.key, null)
+        if (saved.isEmpty()) throw IllegalStateException(failures.firstOrNull() ?: "配图生成失败")
+
+        tasks.progress(taskId, 90, "保存结果…")
+        saveResults(
+            taskId, saved, TaskType.SUITE.key, null,
+            note = if (failures.isEmpty()) null else "完成 ${saved.size}/$count 张",
+        )
     }
 
     // ------------------------------------------------------------ 人物卡三视图
@@ -334,7 +373,13 @@ class TaskRunner(
 
     // ------------------------------------------------------------ 落盘
 
-    private suspend fun saveResults(taskId: String, bytesList: List<ByteArray>, typeKey: String, prompt: String?) {
+    private suspend fun saveResults(
+        taskId: String,
+        bytesList: List<ByteArray>,
+        typeKey: String,
+        prompt: String?,
+        note: String? = null,
+    ) {
         val names = mutableListOf<String>()
         bytesList.forEach { bytes ->
             val name = images.newName("gen", "jpg")
@@ -343,7 +388,7 @@ class TaskRunner(
             names += name
         }
         if (names.isEmpty()) throw IllegalStateException("生成结果为空")
-        tasks.complete(taskId, names)
+        tasks.complete(taskId, names, note)
     }
 
     // ------------------------------------------------------------ 提示词
@@ -352,7 +397,7 @@ class TaskRunner(
      * 哪些类型从外面拿提示词文本。
      *
      * 只有重绘（反推文本）和自定义（用户手写）两种。其余类型各有自足模板：
-     * 换脸 = [Prompts.FACESWAP_TEMPLATE]、拍一套 = 人像/配图模板、人物卡 = 三视图模板。
+     * 换脸 = [Prompts.FACESWAP_TEMPLATE]、配图 = [Prompts.suiteScene]、人物卡 = 三视图模板。
      * 在入口处统一收敛成空串，免得某条调用路径漏改又把旧文本带进模板里。
      */
     private fun promptText(request: WorkRequest): String = when (request.type) {
@@ -392,6 +437,18 @@ class TaskRunner(
             }
             found
         }
+    }
+
+    /**
+     * 只读文件头拿宽高（`inJustDecodeBounds`），不解码整张图。
+     *
+     * 底图动辄 2MB，为了"知道它是几比几"解码一次像素纯属浪费；
+     * 这个调用只解析头部，耗时在微秒级。读不出来返回 0，交给尺寸算法走兜底。
+     */
+    private fun imageSize(bytes: ByteArray): Pair<Int, Int> {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        return options.outWidth.coerceAtLeast(0) to options.outHeight.coerceAtLeast(0)
     }
 
     /** 反推一张图。远程图先在本地转 dataUrl，本地图直接读。 */

@@ -1,5 +1,7 @@
 package com.shiying.app.core
 
+import kotlin.math.roundToInt
+
 /**
  * 常量（对齐 PC 端 `src/shared/constants.ts`）。
  *
@@ -92,26 +94,46 @@ object Constants {
     val ASPECT_OPTIONS: List<String> = ASPECT_RATIOS.keys.toList()
 
     /**
-     * 拍一套各档位对应的像素尺寸（不走 ASPECT_RATIOS 表）。
-     * 1 张 3:4 直出 / 2 张 3:2（左右各一格 3:4）/ 3~4 张 1:1 四宫格。
+     * 配图的输出尺寸：**跟着底图的比例走**，不再固定 3:4。
+     *
+     * 为什么按比例算而不是查表：底图可能是 3:4、4:5、9:16、甚至横图，
+     * 旧实现一律按 3:4 出，竖图被压扁、横图被掰成竖的，用户一眼就看出来"不是这张图的比例"。
+     *
+     * 算法：长边固定 [SUITE_LONG_EDGE]，短边等比换算后取 8 的倍数（多数服务商要求 8/16 对齐），
+     * 再把短边夹进 [SUITE_SHORT_MIN] ~ [SUITE_SHORT_MAX]，防止极端长条图把短边压到没法看。
      */
-    fun suiteSize(count: Int): String = when {
-        count <= 1 -> "768x1024"
-        count == 2 -> "1536x1024"
-        else -> "1024x1024"
+    fun sizeForSource(width: Int, height: Int): String {
+        if (width <= 0 || height <= 0) return FALLBACK_PORTRAIT_SIZE
+        val portrait = height >= width
+        val shortEdge = (SUITE_LONG_EDGE.toDouble() * minOf(width, height) / maxOf(width, height))
+            .roundToInt()
+            .coerceIn(SUITE_SHORT_MIN, SUITE_SHORT_MAX)
+            .let { it / DIMENSION_STEP * DIMENSION_STEP }
+        return if (portrait) "${shortEdge}x$SUITE_LONG_EDGE" else "${SUITE_LONG_EDGE}x$shortEdge"
     }
 
     /**
-     * 拍一套本批画幅。
+     * 接口不认自定义尺寸时的退路。
      *
-     * 人像批有比例下限：比 3:4 更扁的输入一律按 3:4 出，避免四张扁条人像。
-     * 这里按张数直接决定布局，天然满足该约束。
+     * 中转站对 `size` 的宽容度不一样：有的接受任意 8 倍数，有的只认官方三档。
+     * 失败后按底图比例挑最近的一档重试一次，总比"改完直接生成不了"好。
      */
-    fun suiteAspect(count: Int): String = when {
-        count <= 1 -> "3:4"
-        count == 2 -> "3:2"
-        else -> "1:1"
+    fun officialSizeFor(width: Int, height: Int): String {
+        if (width <= 0 || height <= 0) return FALLBACK_PORTRAIT_SIZE
+        val ratio = width.toDouble() / height
+        return when {
+            ratio < 0.85 -> FALLBACK_PORTRAIT_SIZE   // 竖图
+            ratio > 1.18 -> "1536x1024"              // 横图
+            else -> "1024x1024"                      // 方图
+        }
     }
+
+    /** 配图长边。1024x1536 是 gpt-image 系原生竖图档，比旧的 768x1024 多一倍像素。 */
+    private const val SUITE_LONG_EDGE = 1536
+    private const val SUITE_SHORT_MIN = 512
+    private const val SUITE_SHORT_MAX = 1536
+    private const val DIMENSION_STEP = 8
+    private const val FALLBACK_PORTRAIT_SIZE = "1024x1536"
 
     /** 生图画质档位（UI 顺序：1K 标准 / 2K 高清 / 4K 超清）。 */
     val GENERATE_QUALITIES = listOf("1K", "2K", "4K")

@@ -6,7 +6,7 @@ package com.shiying.app.core
  * 设计要点：
  * - 反推 = 忠实重建，优先保真不美化
  * - 换脸 = 双图分工（源图管场景，人物卡管脸）+ 光影融合
- * - 拍一套 = 一致性压倒一切
+ * - 配图（原「拍一套」）= 把底图的空间延展成生活切片，一次一张、不出人像
  * - 人物卡 = 标准三视图身份模板
  *
  * 这些模板是产品的核心资产，改动要跟着效果走，不要为了"更通顺"随手改词。
@@ -138,108 +138,180 @@ object Prompts {
     /** 重绘反过来：新画面画什么全靠反推文本，这是唯一真正依赖反推的类型。 */
     fun redraw(reversePrompt: String): String = "$reversePrompt\n\n$REDRAW_GUIDE"
 
-    // ---------------------------------------------------------------- 拍一套
+    // ---------------------------------------------------------------- 配图（原「拍一套」）
 
-    /** 单批张数决定排布：1 张直出、2 张左右并排（每格 3:4 竖图）、3~4 张走 2×2 四宫格。 */
-    enum class SuiteLayout { SINGLE, PAIR, GRID }
+    /**
+     * 配图：把底图所在的空间延展成 N 张同一天里的生活切片。
+     *
+     * 三个定死的规则，都是踩过坑换来的：
+     * 1. **一次请求只出一张**。旧实现是把 2~4 张塞进一张画布再切开，
+     *    四宫格切完每张只剩 512×512——"生图画质偏低"的源头就在这里，不是模型不行。
+     * 2. **只出生活配图，不出人像**。人像需求走「换脸」（底图定场景 + 人物卡定脸），
+     *    两条线各自把一件事做好，不再用一个模板兼顾两种画面。
+     * 3. **比例跟着底图走**，模板里不再写死 3:4，由 [Constants.sizeForSource] 算。
+     */
 
-    fun suiteLayout(count: Int): SuiteLayout = when {
-        count <= 1 -> SuiteLayout.SINGLE
-        count == 2 -> SuiteLayout.PAIR
-        else -> SuiteLayout.GRID
-    }
+    /**
+     * 配图 · 生活切面。
+     *
+     * 每个切面都是**叙事角度**而不是具体地点，所以它跟着底图自己的场景走：
+     * 底图是咖啡馆就落在咖啡馆，是家里就落在家里，不需要另一套场景清单。
+     *
+     * 写法上刻意避开模型的短板：不提文字、不提精细结构（表盘/栅格/辐条）、
+     * 不提"一堆杂物"，也不提清晰的镜面倒影——这些是它最容易画崩的地方，
+     * 与其在负面词里补救，不如一开始就不要它们出现在描述里。
+     */
+    enum class SceneMood(val label: String, val brief: String) {
+        BEFORE_LEAVING(
+            "出门前",
+            "the last minute before leaving — a chair pushed back and left at an angle, a jacket or a bag " +
+                "dropped over it, one pair of shoes by the door, keys still lying on the table",
+        ),
+        JUST_SAT_DOWN(
+            "刚坐下",
+            "the first minute after sitting down — a cup set down slightly off centre, a crumpled napkin, " +
+                "the chair still turned the way it was pushed back",
+        ),
+        JUST_CAME_BACK(
+            "刚回来",
+            "the minute after coming back — a bag dropped on the sofa and still holding its dent, " +
+                "shoes left by the door one upright and one tipped over, a coat hung crooked on a hook",
+        ),
+        BY_THE_WINDOW(
+            "窗边",
+            "the window left a little open — the curtain pushed to one side, daylight lying on the sill, " +
+                "one or two things set down there and not moved since",
+        ),
+        HALF_WAY_THROUGH(
+            "做到一半",
+            "something stopped halfway — a cloth folded only once and left there, a spoon set down beside " +
+                "a bowl, the surface around them still disturbed",
+        ),
+        A_CORNER(
+            "房间一角",
+            "one corner of the room — wall, floor, a plant, low light lying across the floor, " +
+                "one thing left there and not put back",
+        ),
+        STEPPING_OUT(
+            "走出去",
+            "a doorway seen from the inside — the door left a little open, a pair of shoes just inside " +
+                "the threshold, corridor light coming in at an angle",
+        ),
+        HALF_FINISHED(
+            "进行到一半",
+            "a meal left unfinished — a plate with food still on it, a glass with a little left at the " +
+                "bottom, chopsticks set down across the rim",
+        ),
+        POCKET_DUMP(
+            "刚从口袋里掏出来",
+            "two or three small things just put down together — a phone lying screen down, keys, one earphone — " +
+                "still slightly out of place, and nothing else added to them",
+        ),
+        THE_SKY(
+            "天色",
+            "the weather and the hour — the light outside a window, a street lamp just coming on, " +
+                "tree shadows on a wall, laundry hanging, the ground still wet",
+        ),
+        GLASS_LIGHT(
+            "玻璃上的光",
+            "light moving on glass — a soft brightness sliding across a window pane, a bottle, a glass of " +
+                "water, colour bleeding through, nothing clearly mirrored",
+        ),
+        JUST_GOT_UP(
+            "刚起来",
+            "a bed or a sofa just left — the sheet still holding the shape of a few minutes ago, " +
+                "the blanket pulled back halfway, a pillow still pressed down",
+        ),
+        AFTERNOON_PATCH(
+            "午后光斑",
+            "a patch of afternoon light — a bright shape lying slowly across a wall or a floor, " +
+                "dust hanging in the beam, the shadow edge soft at one end",
+        ),
+        TABLE_SHADOW(
+            "桌面影子",
+            "the shadow a table throws — a few ordinary things resting inside it, one edge of them catching " +
+                "the light, the rest of the frame quiet",
+        ),
+        ;
 
-    private fun layoutInstruction(count: Int, portrait: Boolean): String {
-        val noun = if (portrait) "portrait photographs of the same person" else "close-up photographs"
-        return when (suiteLayout(count)) {
-            SuiteLayout.SINGLE -> buildString {
-                append("Produce one single vertical photograph, 3:4 aspect ratio, one shot only, full-bleed. ")
-                append(
-                    if (portrait) "The frame holds one person only."
-                    else "The frame holds one close-up subject only, no people."
-                )
-                append(" No borders, no frames, no collage.")
+        companion object {
+            /**
+             * 一次挑 count 个互不重复的切面，并避开最近用过的。
+             *
+             * 一批挑完而不是逐张挑：逐张挑要靠外部状态记"前面用过谁"，容易漏；
+             * 一次挑完天然保证同批不撞，跨批再把上一批塞进 [exclude]。
+             */
+            fun pickMany(
+                count: Int,
+                exclude: Collection<SceneMood> = emptyList(),
+                random: kotlin.random.Random = kotlin.random.Random.Default,
+            ): List<SceneMood> {
+                val need = count.coerceIn(1, entries.size)
+                val picked = mutableListOf<SceneMood>()
+                var pool = entries.filterNot { it in exclude }.shuffled(random).toMutableList()
+                while (picked.size < need) {
+                    if (pool.isEmpty()) pool = entries.shuffled(random).toMutableList()
+                    picked += pool.removeAt(0)
+                }
+                return picked
             }
-
-            SuiteLayout.PAIR -> "Produce one single image that contains exactly two $noun side by side, left and right, " +
-                "each occupying a 3:4 vertical frame. The left and right halves must show different moments, " +
-                "not the same photo twice. No visible divider line, no borders, no panel frames, no collage poster look. " +
-                "Each half must be a complete standalone photograph that can be cropped out separately. " +
-                "Nothing may cross the vertical center line."
-
-            SuiteLayout.GRID -> "Produce one single image that contains exactly four $noun arranged in a natural 2x2 grid. " +
-                "No visible divider lines, no borders, no panel frames, no collage poster look. " +
-                "Each area must be a complete standalone photograph that can be cropped out separately. " +
-                "Nothing may cross the internal horizontal or vertical center boundaries."
         }
     }
 
     /**
-     * 拍一套 · 人像批。
-     * 图序：第一张 = 底图（人 / 造型 / 场景 / 光线 / 色调 / 氛围），第二张起 = 同一人的面部身份参考。
+     * 配图 · 单张模板。
+     *
+     * 目标是**同一天里被随手拍下来的一个瞬间**：照片的价值不在构图多好，
+     * 而在于它确实发生过。
+     *
+     * 四条规定，每条都是踩坑换来的：
+     * 1. **一次只出一张**。旧实现把 2~4 张塞进一张画布再切，切完每张只剩 1/N 像素。
+     * 2. **不是编辑，是另拍一张**。这是"只变光影"的根因：/images/edits 天生是
+     *    "改这张图"的语义，旧模板还写着 Keep its space, its objects，等于命令模型
+     *    保留原图；它最保守、最不容易出错的做法就是只调光。所以开头先显式否掉编辑语义。
+     * 3. **画里没有人，但有人刚走**。生活感不靠人实现：床单还没散掉的形状、
+     *    被推开一半的椅子、门槛内侧那双鞋，比一个站着的人更"刚发生过"，
+     *    而这些恰好是模型最不会画的东西。所以切面全部用痕迹表达，并硬禁一切人体。
+     * 4. **参考图只提供生活底色**（光色、材质、物件调性、年代感），不提供构图。
+     *    不强求三张在同一个房间——过度锚定场景，模型又会退回"改这张图"。
      */
-    fun suitePortrait(count: Int): String = layoutInstruction(count, true) + "\n" +
-        "The first image (the first image in the image field) is the base reference: it defines the person, " +
-        "hairstyle, outfit, accessories, body proportions, age impression, scene, environment, lighting, " +
-        "color tone, and overall mood of the photoshoot. If additional face reference images (the second and " +
-        "subsequent images in the image field, photos of the same person) are provided, use them only as a " +
-        "light facial-identity guide: keep the same person's face, without over-locking facial details.\n" +
-        "Every shot must contain the same person. Identity, hairstyle, hair color, outfit, accessories, body " +
-        "proportions, environment, lighting, color tone, image texture and photographic style must stay " +
-        "consistent with the base reference.\n" +
-        "These must feel like real, lively moments from an actual photoshoot — natural, expressive, a little " +
-        "spontaneous, with the atmosphere of a fashionable short-video shoot, never stiff, posed, or repetitive. " +
-        "Vary pose, body angle, gaze direction, hand gesture, composition, framing, camera distance and camera " +
-        "angle naturally. Front view, three-quarter view, profile view or back view are only examples, not a " +
-        "fixed checklist: let the mood of the base reference decide what fits.\n" +
-        "Do not change the person, outfit, hairstyle, scene, lighting setup or color grading. Only vary natural " +
-        "photographic elements such as pose, angle, gesture, composition and framing.\n" +
-        "No text, no labels, no numbers, no watermark, no logo, no collage poster style, no extra people, no " +
-        "different person, no changed face, no changed hairstyle, no changed outfit, no changed scene, no " +
-        "dramatic style change, no deformed hands, no cropped head, no subject crossing between areas."
+    fun suiteScene(mood: SceneMood): String = """
+Produce one single full-bleed photograph, matching the aspect ratio of the reference image and nothing else about it. One shot only. No borders, no frames, no collage.
 
-    /**
-     * 拍一套 · 配图批（非人物特写）。
-     * 只带底图、不带人脸参考——否则静物格里会冒出那个人。
-     */
-    fun suiteScene(count: Int): String {
-        val pick = if (count <= 1) "Pick the single most fitting subject"
-        else "Pick the $count most fitting subjects, each a different one"
-        return layoutInstruction(count, false) + "\n" +
-            "The first image (the first image in the image field) is a styling and atmosphere reference for a " +
-            "set of social-media companion photos. Do not copy it literally, and do not place the person in the " +
-            "frame. Extract from it the outfit, the objects on the scene, the space, the materials, the direction " +
-            "of light, the color grading and the mood, then build genuine close-up photographs of those elements.\n" +
-            "$pick from these categories, choosing freely based on what the reference actually contains:\n" +
-            "- outfit detail: fabric, sleeve, cuff, hem, shoes, bag, accessories, material texture\n" +
-            "- food and table: plate, cup, cutlery, dessert, drink, table surface\n" +
-            "- environment wide: the whole space, interior, street, room, with real depth\n" +
-            "- environment detail: window light, wall texture, plants, lamps, shadows falling on a surface\n" +
-            "Frame every shot as a real close-up or detail shot taken during the same photoshoot, as if with the " +
-            "same camera and lens moments before or after the portraits. Same color temperature, same light " +
-            "direction, same color grading, same depth-of-field character as the reference, so the whole set " +
-            "looks like one coherent shoot.\n" +
-            "Make it read as a real photograph rather than a rendered image. Keep the imperfections that make " +
-            "photos real: fabric wrinkles, small scratches on a table, natural reflections on glass, slight " +
-            "grain, shallow depth of field with natural bokeh, slight asymmetry, uneven natural light.\n" +
-            "Absolute restrictions:\n" +
-            "- no text of any kind: no signs, menus, labels, packaging text, screen content, book pages, " +
-            "watermarks, logos or brand marks\n" +
-            "- no human face, no full face, no group of people, no crowd, and no face reflected in mirrors, " +
-            "glass or water\n" +
-            "- no close-up of hands or fingers\n" +
-            "A human presence is allowed only as a clothing or body fragment (a sleeve, a hem, a shoulder, a leg, " +
-            "a silhouette from behind), never a face.\n" +
-            "Never fully symmetric, never perfectly even lighting, no over-saturation, no over-smoothing, no CG " +
-            "look, no 3D render look, no plastic texture, no stock-photo perfection, no poster layout, no " +
-            "decorative graphics."
-    }
+This is not an edit. It is not a retouch, not a relight, and not a colour grade of the reference image. Do not return a variation of the picture you were given.
+
+Read the reference image as a sample of one person's ordinary life: the colour and warmth of the light, the age and wear of the surfaces, the kind of objects they keep, the pace and taste of their days. Do not copy its framing, its camera position, its subject, or where anything in it is placed. You are not matching that photograph — you are shooting a different minute of the same person's life, in a place that belongs to the same world.
+
+WHAT THIS PHOTOGRAPH IS
+A room with nobody in it, one minute after the person whose day this is stepped out. The frame is not empty: it is full of what they just left behind. The subject here is the trace, never the person.
+
+THIS FRAME
+${mood.brief}
+
+At least two objects in this frame must not appear in the reference image at all — small, cheap, matte, ordinary things that get put down and left at an angle. Nothing in the frame should sit where the reference image had it.
+
+CAMERA
+Pick the position this moment deserves, and pick one the reference image did not use: a different height, a different distance, a different direction. If the reference is a wide scene, move in. If it is a close shot, pull back and show the room around it. A table edge running out of the frame or a wall cutting a corner is normal.
+
+LIGHT
+Directional, uneven, and coming from somewhere specific: a window, a doorway, a lamp left on. Let one part of the frame be clearly brighter and let the rest fall away. Never even lighting from no particular source.
+
+TEXTURE
+Shoot it like a phone that happened to be in a hand, not like a photographer: available light only, off-centre framing, imperfect crop, slightly tilted horizon, visible grain, white balance slightly off, highlights occasionally blown, small everyday clutter left where it fell.
+
+ABSOLUTE RESTRICTIONS
+- nobody in this room, in any form: no person, no face, no head, no hand, no arm, no wrist, no shoulder, no leg, no foot, no silhouette, no figure walking away, nobody reflected in glass, water or a mirror
+- no text of any kind: no signs, menus, labels, packaging text, screen content, book pages, watermarks, logos or brand marks
+- no product still life, no flat lay, no neatly arranged objects, no advertising or catalogue look
+- avoid what image models render badly: no thin repetitive structures (bicycle spokes, wire mesh, railings, blinds, grids), no intricate mechanisms, no dials, gauges or keyboards, no dense piles of small objects, no clear mirror image of the room, no symmetric architecture
+- never fully symmetric, no studio softbox look, no over-saturation, no over-smoothing, no CG look, no 3D render look, no plastic texture, no stock-photo perfection, no poster layout, no decorative graphics
+""".trimIndent()
 
     /**
      * 多图输入时补一段图序说明。
      *
      * 模型对「第几张是什么」的服从度明显依赖这句显式声明，不能只靠模板里的图1/图2 措辞。
-     * 拍一套除外——它自带图序说明，再叠加会干扰排布指令。
+     * 配图除外——它自带完整的画面指令，再叠加会干扰。
      */
     fun multiImagePrefix(sourceCount: Int, faceCount: Int): String? = when {
         faceCount <= 0 -> null

@@ -104,6 +104,21 @@ class ImageStore(
         return "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
 
+    /**
+     * 本地图 → dataUrl，先按长边缩放再压 JPEG。
+     *
+     * 相册里的成品可能是 2K/4K，直接 base64 会变成十几 MB，视觉模型接口会拒收；
+     * 反推要的是"看得清"，不是原画质，所以这里统一缩到 [Constants.MAX_IMAGE_EDGE]。
+     */
+    suspend fun dataUrlScaled(name: String, maxEdge: Int = Constants.MAX_IMAGE_EDGE): String? =
+        withContext(Dispatchers.IO) {
+            val bitmap = decode(name, maxEdge) ?: return@withContext null
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, Constants.IMAGE_JPEG_QUALITY, out)
+            bitmap.recycle()
+            "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }
+
     /** 解码成 Bitmap（按长边采样，避免一张 4000px 原图直接 OOM）。 */
     fun decode(name: String, maxEdge: Int = Constants.MAX_IMAGE_EDGE): Bitmap? {
         val bytes = read(name) ?: return null

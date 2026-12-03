@@ -3,9 +3,6 @@ package com.shiying.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -238,20 +235,16 @@ private fun PreviewOverlay(vm: AppViewModel, post: ResolvedPost, startIndex: Int
     val context = LocalContext.current
     val pagerState = rememberPagerState(initialPage = startIndex) { post.images.size }
 
-    // 图片选择器注册在预览页这一层，不放到底部面板内部：面板是独立 Dialog 窗口，
-    // 把 launcher 放进随开关销毁的组合里，等于给自己挖一个"偶尔点上传没反应"的坑
-    val facePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri -> uri?.let(vm::useTempFace) }
-    val pickFacePhoto = {
-        facePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-    }
-
     // 返回键先关预览，而不是直接退出 App——全屏看图时这是最容易踩错的一步
     androidx.activity.compose.BackHandler { vm.closePreview() }
 
     LaunchedEffect(startIndex) {
         if (pagerState.currentPage != startIndex) pagerState.scrollToPage(startIndex)
+    }
+
+    // 滑动换页时把当前索引同步回 VM：否则「反推 / 保存这张」会作用在最初点开的那张上
+    LaunchedEffect(pagerState.currentPage) {
+        vm.syncPreviewPage(pagerState.currentPage)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Ink.Base)) {
@@ -272,6 +265,16 @@ private fun PreviewOverlay(vm: AppViewModel, post: ResolvedPost, startIndex: Int
                     Text("✕", fontSize = 17.sp, color = Ink.TextSecondary)
                 }
                 Spacer(Modifier.weight(1f))
+                // 单张保存放在这里而不是底部操作行：操作行是横向滚动的，多一个胶囊就被挤出屏幕，
+                // 用户只看得见顶栏那个「全部保存」，会以为不能只存一张。
+                TextButton(onClick = vm::downloadCurrent, enabled = !vm.downloading) {
+                    Text(
+                        if (vm.downloading) "保存中…" else "保存这张",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Ink.Blue,
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
                 MicroLabel("${pagerState.currentPage + 1} / ${post.images.size}")
             }
 
@@ -337,18 +340,11 @@ private fun PreviewOverlay(vm: AppViewModel, post: ResolvedPost, startIndex: Int
             }
         }
     }
-
-    // 三个操作面板
-    vm.pickerType?.let { type ->
-        CardPickerSheet(vm = vm, type = type, onPickFace = pickFacePhoto)
-    }
-    if (vm.suiteSheet) SuiteSheet(vm = vm)
-    if (vm.customSheet) CustomSheet(vm = vm, onPickFace = pickFacePhoto)
 }
 
 /** 一排操作。横向可滚，不折行——折行会让底部面板忽高忽低。 */
 @Composable
-private fun ActionRow(vm: AppViewModel, hasPrompt: Boolean) {
+internal fun ActionRow(vm: AppViewModel, hasPrompt: Boolean) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -358,14 +354,13 @@ private fun ActionRow(vm: AppViewModel, hasPrompt: Boolean) {
         ActionPill("反推", primary = !hasPrompt) { vm.analyzeCurrent() }
         ActionPill("重绘") { vm.requestAction(TaskType.REDRAW) }
         ActionPill("换脸") { vm.requestAction(TaskType.FACESWAP) }
-        ActionPill("拍一套") { vm.requestAction(TaskType.SUITE) }
+        ActionPill("配图") { vm.requestAction(TaskType.SUITE) }
         ActionPill("自定义") { vm.requestAction(TaskType.CUSTOM) }
-        ActionPill("存原图") { vm.downloadCurrent() }
     }
 }
 
 @Composable
-private fun ActionPill(text: String, primary: Boolean = false, onClick: () -> Unit) {
+internal fun ActionPill(text: String, primary: Boolean = false, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .height(40.dp)
@@ -425,7 +420,7 @@ private fun PromptPanel(
 // ---------------------------------------------------------------- 人物卡选择
 
 @Composable
-private fun CardPickerSheet(vm: AppViewModel, type: TaskType, onPickFace: () -> Unit) {
+internal fun CardPickerSheet(vm: AppViewModel, type: TaskType, onPickFace: () -> Unit) {
     val cards = vm.cards.value
 
     BottomSheet(onDismiss = vm::dismissPicker) {
@@ -518,8 +513,7 @@ private fun CardPickerSheet(vm: AppViewModel, type: TaskType, onPickFace: () -> 
  * 而你连缩略图都没看清。多一次点击换一次「先看清楚」的机会，划算。
  */
 @Composable
-private fun TempFaceBlock(
-    vm: AppViewModel,
+private fun TempFaceBlock(    vm: AppViewModel,
     onPick: () -> Unit,
     onUse: ((String) -> Unit)? = null,
 ) {
@@ -620,51 +614,41 @@ private fun TempFaceBlock(
     }
 }
 
-/** 拍一套：配比 + 是否带人脸。 */
+/** 配图：只选张数。 */
 @Composable
-private fun SuiteSheet(vm: AppViewModel) {
-    val hasCard = vm.cards.value.any { it.hasCardImage }
-
+internal fun SuiteSheet(vm: AppViewModel) {
     BottomSheet(onDismiss = vm::dismissSuiteSheet) {
-        Text("拍一套", style = MaterialTheme.typography.titleLarge, color = Ink.TextPrimary)
+        Text("配图", style = MaterialTheme.typography.titleLarge, color = Ink.TextPrimary)
         Spacer(Modifier.height(4.dp))
         Text(
-            "用这张图的造型和场景，延展出一组同一场景下的新照片。",
+            "用这张图的空间和光线，延展成几段同一天里的生活片段。只出生活场景，不带人物。",
             style = MaterialTheme.typography.bodySmall,
             color = Ink.TextSecondary,
         )
 
         Spacer(Modifier.height(16.dp))
-        SectionTitle("配比")
+        SectionTitle("要几张")
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SuiteMixOption(vm, "4 张人像", 4, 0)
-            SuiteMixOption(vm, "2 人像 + 2 配图", 2, 2)
-            SuiteMixOption(vm, "4 张配图（细节/环境）", 0, 4)
-        }
-
-        if (hasCard && vm.suitePortrait > 0) {
-            Spacer(Modifier.height(16.dp))
-            SectionTitle("人脸参考")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip("带我的脸", vm.suiteUseFace, { vm.useSuiteFace(true) })
-                Chip("只用底图的脸", !vm.suiteUseFace, { vm.useSuiteFace(false) })
+            for (count in 1..3) {
+                SuiteCountOption(vm, "$count 张", count)
             }
         }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "每张单独生成、单独出图，所以张数越多等得越久（一张约 20~40 秒）。" +
+                "每张会从十几种生活切面里挑一种（出门前、窗边、刚回来…），同一批里不重复。",
+            style = MaterialTheme.typography.bodySmall,
+            color = Ink.TextTertiary,
+        )
 
         Spacer(Modifier.height(18.dp))
-        PrimaryButton(
-            text = "开始生成",
-            onClick = {
-                val face = if (vm.suiteUseFace) vm.defaultUsableCardId()?.let { FaceSource.Card(it) } else null
-                vm.confirmSuite(face)
-            },
-        )
+        PrimaryButton(text = "开始生成", onClick = vm::confirmSuite)
     }
 }
 
 @Composable
-private fun SuiteMixOption(vm: AppViewModel, label: String, portrait: Int, scene: Int) {
-    val selected = vm.suitePortrait == portrait && vm.suiteScene == scene
+private fun SuiteCountOption(vm: AppViewModel, label: String, count: Int) {
+    val selected = vm.suiteCount == count
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -675,7 +659,7 @@ private fun SuiteMixOption(vm: AppViewModel, label: String, portrait: Int, scene
                 if (selected) Ink.Blue.copy(alpha = 0.7f) else Color.Transparent,
                 RoundedCornerShape(14.dp),
             )
-            .clickable { vm.setSuiteMix(portrait, scene) }
+            .clickable { vm.updateSuiteCount(count) }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -689,7 +673,7 @@ private fun SuiteMixOption(vm: AppViewModel, label: String, portrait: Int, scene
 
 /** 自定义：自己写提示词，可选带脸。 */
 @Composable
-private fun CustomSheet(vm: AppViewModel, onPickFace: () -> Unit) {
+internal fun CustomSheet(vm: AppViewModel, onPickFace: () -> Unit) {
     val cards = vm.cards.value
 
     BottomSheet(onDismiss = vm::dismissCustomSheet) {

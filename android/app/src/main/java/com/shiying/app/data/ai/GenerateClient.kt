@@ -22,9 +22,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
-/** 拍一套的两类批次。配图批不带人脸参考，否则静物格里会冒出那个人。 */
-enum class SuiteKind { PORTRAIT, SCENE }
-
 /**
  * 一次生图请求。
  *
@@ -39,10 +36,18 @@ data class GenerateRequest(
     val faces: List<ByteArray> = emptyList(),
     val aspectRatio: String = "3:4",
     val quality: String = "1K",
-    val suiteBatch: SuiteKind? = null,
-    val suiteCount: Int = 1,
-    /** 拍一套的像素尺寸要覆盖默认表（3:2、3:4 不在 [Constants.ASPECT_RATIOS] 里）。 */
+    /**
+     * 配图用哪一种「生活切面」。非空即走配图模板——一次请求只出一张，
+     * 所以这里不需要再用「批次」区分人像/配图，也不再需要张数。
+     */
+    val suiteMood: Prompts.SceneMood? = null,
+    /** 覆盖默认尺寸表（配图按底图比例算，见 [Constants.sizeForSource]）。 */
     val sizeOverride: String? = null,
+    /**
+     * [sizeOverride] 被接口拒绝时的退路（官方三档之一，见 [Constants.officialSizeFor]）。
+     * 为空表示不重试——只有配图会传，其它类型本来就是官方尺寸。
+     */
+    val fallbackSize: String? = null,
 )
 
 class GenerateResult(val images: List<ByteArray>, val model: String)
@@ -94,37 +99,52 @@ class GenerateClient(
         onProgress(25, "提交请求…")
         val started = System.currentTimeMillis()
 
-        val form = MultipartBody.Builder().setType(MultipartBody.FORM)
-            .addFormDataPart("model", api.model)
-            .addFormDataPart("prompt", prompt)
-            .addFormDataPart("size", size)
-            .apply { qualityApi?.let { addFormDataPart("quality", it) } }
-            .addFormDataPart("n", "1")
-            // 大图走 url：base64 体积再涨 33%，拖慢接收；画质由 size/quality 决定，与传输方式无关
-            .addFormDataPart("response_format", if (useRatioQuality) "url" else "b64_json")
-
-        request.source.forEachIndexed { i, bytes ->
-            form.addFormDataPart("image", if (i == 0) "source.png" else "source-$i.png", bytes.toImagePart())
-        }
-        request.faces.forEachIndexed { i, bytes ->
-            form.addFormDataPart("image", if (i == 0) "face.png" else "face-$i.png", bytes.toImagePart())
-        }
-
         val url = api.baseUrl.trimEnd('/') + "/images/edits"
-        logger.info(LogStage.AI, "生图请求", "type" to request.type.key, "detail" to meta)
 
-        val httpRequest = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${api.apiKey}")
-            .post(form.build())
-            .build()
+        suspend fun submit(withSize: String): Pair<okhttp3.Response, String> {
+            val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("model", api.model)
+                .addFormDataPart("prompt", prompt)
+                .addFormDataPart("size", withSize)
+                .apply { qualityApi?.let { addFormDataPart("quality", it) } }
+                .addFormDataPart("n", "1")
+                // 大图走 url：base64 体积再涨 33%，拖慢接收；画质由 size/quality 决定，与传输方式无关
+                .addFormDataPart("response_format", if (useRatioQuality) "url" else "b64_json")
 
-        val response = runCatching { longClient.newCall(httpRequest).execute() }.getOrElse {
-            logger.error(LogStage.AI, "生图请求异常", it, "detail" to meta)
-            throw GenerateException("请求失败：${it.message}｜$meta")
+            request.source.forEachIndexed { i, bytes ->
+                form.addFormDataPart("image", if (i == 0) "source.png" else "source-$i.png", bytes.toImagePart())
+            }
+            request.faces.forEachIndexed { i, bytes ->
+                form.addFormDataPart("image", if (i == 0) "face.png" else "face-$i.png", bytes.toImagePart())
+            }
+
+            val httpRequest = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${api.apiKey}")
+                .post(form.build())
+                .build()
+
+            val response = runCatching { longClient.newCall(httpRequest).execute() }.getOrElse {
+                logger.error(LogStage.AI, "生图请求异常", it, "detail" to meta)
+                throw GenerateException("请求失败：${it.message}｜$meta")
+            }
+            return response to response.use { it.body.string() }
         }
 
-        val text = response.use { it.body.string() }
+        logger.info(LogStage.AI, "生图请求", "type" to request.type.key, "detail" to meta)
+        var (response, text) = submit(size)
+
+        // 配图的尺寸是按底图比例现算的，中转站不一定都收。被拒时换官方档再试一次，
+        // 否则用户看到的是"改完就生成不了了"——这是体验事故，不是功能问题。
+        val fallback = request.fallbackSize
+        if (!response.isSuccessful && fallback != null && fallback != size && looksLikeSizeRejection(text)) {
+            logger.warn(LogStage.AI, "尺寸不被接受，改用官方档重试", "size" to size, "fallback" to fallback)
+            onProgress(30, "换一个尺寸重试…")
+            val retried = submit(fallback)
+            response = retried.first
+            text = retried.second
+        }
+
         val headerMs = System.currentTimeMillis() - started
 
         if (!response.isSuccessful) {
@@ -139,6 +159,13 @@ class GenerateClient(
         onProgress(35, "读取响应…")
         val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
             ?: throw GenerateException("响应不是 JSON：${text.take(120)}")
+
+        // 有的中转站错误也用 HTTP 200 返回（{"error":{...}}）。不识别的话，
+        // 用户看到的是"生图返回为空"，而真实原因是 Key 失效或额度用完。
+        root.errorMessage()?.let { message ->
+            logger.error(LogStage.AI, "生图返回错误对象", "detail" to meta, "body" to text.take(200))
+            throw GenerateException(message)
+        }
 
         // 1) 同步返回图片
         extractImages(root).takeIf { it.isNotEmpty() }?.let {
@@ -175,18 +202,17 @@ class GenerateClient(
 
     private fun buildPrompt(req: GenerateRequest): String {
         // 每种类型的提示词来源是固定的，不共用「request.prompt」这一个口袋：
-        // 拍一套/人物卡/换脸各自带模板，只有重绘/自定义用外部文本。
+        // 配图/人物卡/换脸各自带模板，只有重绘/自定义用外部文本。
         val base = when {
-            req.suiteBatch == SuiteKind.PORTRAIT -> Prompts.suitePortrait(req.suiteCount)
-            req.suiteBatch == SuiteKind.SCENE -> Prompts.suiteScene(req.suiteCount)
+            req.suiteMood != null -> Prompts.suiteScene(req.suiteMood)
             req.type == TaskType.FACESWAP -> Prompts.faceswap()
             req.type == TaskType.REDRAW -> Prompts.redraw(req.prompt)
             req.type == TaskType.PERSON_CARD -> Prompts.PERSON_CARD
             else -> req.prompt
         }
 
-        // 拍一套自带图序说明，再叠加通用前缀会干扰排布指令
-        if (req.suiteBatch != null) return base
+        // 配图模板自带完整的画面与构图指令，再叠加通用图序前缀反而和它抢权重
+        if (req.suiteMood != null) return base
 
         val prefix = when {
             req.type == TaskType.PERSON_CARD && req.source.size >= 2 ->
@@ -197,6 +223,20 @@ class GenerateClient(
             else -> Prompts.multiImagePrefix(req.source.size, req.faces.size)
         }
         return if (prefix != null) "$prefix\n\n$base" else base
+    }
+
+    /**
+     * 判断失败是不是「尺寸不被接受」。
+     *
+     * 只看关键词不看状态码：同一个 400 也可能是图太大、字段缺失，
+     * 盲目重试只会把一次失败变成两次，还得让用户多等一轮。
+     */
+    private fun looksLikeSizeRejection(body: String): Boolean {
+        val lower = body.lowercase()
+        val mentionsSize = "size" in lower || "dimension" in lower || "resolution" in lower
+        val complains = "invalid" in lower || "unsupported" in lower ||
+            "not support" in lower || "must be" in lower || "incorrect" in lower
+        return mentionsSize && complains
     }
 
     // ------------------------------------------------------------ 轮询
@@ -317,6 +357,19 @@ class GenerateClient(
 
     private fun JsonObject.string(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+    /** 顶层 `error` 字段 → 能给人看的一句话。没有就返回 null。 */
+    private fun JsonObject.errorMessage(): String? {
+        val err = this["error"] ?: return null
+        val detail = (err as? JsonObject)?.string("message")
+            ?: (err as? JsonPrimitive)?.takeIf { it.isString }?.content
+        return when {
+            detail.isNullOrBlank() -> "生图失败：服务端返回了错误对象，详情见日志"
+            detail.contains("api key", ignoreCase = true) || detail.contains("unauthorized", ignoreCase = true) ->
+                "生图 API Key 无效或已过期，去设置里换一把（服务端原话：$detail）"
+            else -> "生图失败：$detail"
+        }
+    }
 
     /**
      * 文件名固定 `.png`（对文件名敏感的服务商认这个），但 MIME 按真实字节判断——

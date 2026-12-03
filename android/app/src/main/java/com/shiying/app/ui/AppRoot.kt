@@ -1,6 +1,9 @@
 package com.shiying.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -45,6 +48,15 @@ fun AppRoot(vm: AppViewModel) {
     val usage by vm.usageRecords.collectAsState()
     val settings by vm.settingsFlow.collectAsState(initial = null)
 
+    // 参考脸选择器挂在根层：底部面板是独立 Dialog 窗口，launcher 放进面板会随开关销毁，
+    // 早晚出现「点上传没反应」。根层与应用同生命周期，提取页和相册页共用同一个。
+    val facePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri -> uri?.let(vm::useTempFace) }
+    val pickFacePhoto = {
+        facePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+
     // 提示条到点自己消失，不用用户去点
     LaunchedEffect(vm.banner) {
         if (vm.banner != null) {
@@ -75,7 +87,7 @@ fun AppRoot(vm: AppViewModel) {
             }
 
             // 预览页是全屏的，底部页签要让位
-            AnimatedVisibility(visible = vm.previewIndex == null && !vm.showLogs) {
+            AnimatedVisibility(visible = vm.previewIndex == null && vm.albumPreview == null && !vm.showLogs) {
                 BottomBar(current = vm.tab, onSelect = vm::selectTab)
             }
         }
@@ -94,6 +106,14 @@ fun AppRoot(vm: AppViewModel) {
             }
         }
     }
+
+    // 三个操作面板挂在根层：它们只靠 VM 状态驱动，所以「从帖子」和「从相册」共用同一套，
+    // 不需要为相册再复制一份面板与状态
+    vm.pickerType?.let { type ->
+        CardPickerSheet(vm = vm, type = type, onPickFace = pickFacePhoto)
+    }
+    if (vm.suiteSheet) SuiteSheet(vm = vm)
+    if (vm.customSheet) CustomSheet(vm = vm, onPickFace = pickFacePhoto)
 }
 
 @Composable

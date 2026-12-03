@@ -116,17 +116,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var aspect by mutableStateOf("3:4")
         private set
 
-    /** 拍一套配比。 */
-    var suitePortrait by mutableStateOf(4)
-        private set
-
-    var suiteScene by mutableStateOf(0)
-        private set
-
-    var suiteUseFace by mutableStateOf(true)
+    /**
+     * 配图张数（1~3）。
+     *
+     * 一次请求只出一张，所以这个数字是"要发几次请求"，不是"一次出几张"。
+     * 旧的「4 人像 / 2+2 / 4 配图」配比已经下线——配图只出生活场景。
+     */
+    var suiteCount by mutableStateOf(3)
         private set
 
     var downloading by mutableStateOf(false)
+        private set
+
+    // ---------------------------------------------------------------- 相册工作台
+
+    /**
+     * 相册里正在看的那张图。
+     *
+     * 存在 VM 而不是页面局部：任务提交后要顺手把预览关掉，页面局部状态管不到这件事。
+     */
+    var albumPreview by mutableStateOf<AlbumItem?>(null)
+        private set
+
+    /**
+     * 非 null 表示这次操作拿相册图当底图。
+     *
+     * 与 [previewIndex] 互斥：一个来自帖子预览，一个来自相册，同一时刻只可能有一个。
+     */
+    var albumTarget by mutableStateOf<AlbumItem?>(null)
+        private set
+
+    /** 「再做一次」的动作选择面板。 */
+    var albumActionSheet by mutableStateOf(false)
+        private set
+
+    /** 相册图的反推结果。与帖子预览的 [prompt] 分开存，避免两边的文本串味。 */
+    var albumPrompt by mutableStateOf<String?>(null)
+        private set
+
+    var albumAnalyzing by mutableStateOf(false)
         private set
 
     // ---------------------------------------------------------------- 提取动作
@@ -137,6 +165,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             previewIndex = null
             actionError = null
         }
+        if (next != Tab.ALBUM) closeAlbumPreview()
     }
 
     fun openLogs() {
@@ -205,6 +234,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         actionError = null
     }
 
+    /**
+     * 预览页左右滑到另一张时同步当前索引。
+     *
+     * 不同步的话，「反推 / 保存这张」永远作用在最初点开的那张——滑到第三张点保存，
+     * 落到相册里的是第一张。这种"看起来生效了、其实作用在别处"的错最难被发现。
+     */
+    fun syncPreviewPage(index: Int) {
+        if (previewIndex != index) previewIndex = index
+    }
+
     fun closePreview() {
         previewIndex = null
         actionError = null
@@ -227,13 +266,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         aspect = value
     }
 
-    fun setSuiteMix(portrait: Int, scene: Int) {
-        suitePortrait = portrait
-        suiteScene = scene
-    }
-
-    fun useSuiteFace(value: Boolean) {
-        suiteUseFace = value
+    fun updateSuiteCount(count: Int) {
+        suiteCount = count.coerceIn(1, 3)
     }
 
     // ---------------------------------------------------------------- 反推
@@ -308,24 +342,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun requestAction(type: TaskType) {
         actionError = null
+        // 从相册发起时先把动作选择面板收掉，否则会和下面的操作面板叠两层
+        if (albumActionSheet) albumActionSheet = false
         when (type) {
             TaskType.REDRAW, TaskType.FACESWAP -> pickerType = type
-            TaskType.SUITE -> {
-                suiteUseFace = cards.value.any { it.hasCardImage }
-                suiteSheet = true
-            }
+            // 配图不选脸也不选卡，直接开面板选张数
+            TaskType.SUITE -> suiteSheet = true
             TaskType.CUSTOM -> {
-                customPrompt = prompt
+                // 相册来的用相册反推文本；帖子来的用预览页那份，两边不混
+                customPrompt = if (albumTarget != null) albumPrompt.orEmpty() else prompt
                 customSheet = true
             }
             else -> Unit
         }
     }
-
-    /** 拍一套没有逐张选卡这一步，用默认卡；默认卡没成品就退到第一张有成品三视图的。 */
-    fun defaultUsableCardId(): String? =
-        cards.value.firstOrNull { it.isDefault && it.hasCardImage }?.id
-            ?: cards.value.firstOrNull { it.hasCardImage }?.id
 
     fun dismissPicker() {
         pickerType = null
@@ -356,10 +386,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         submit(type, face)
     }
 
-    /** 拍一套确认。 */
-    fun confirmSuite(face: FaceSource?) {
+    /**
+     * 配图确认。
+     *
+     * 不收人脸参考了：配图只出生活场景，要出带人的照片走「换脸」
+     * （底图定场景 + 人物卡定脸，一张一张来）。
+     */
+    fun confirmSuite() {
         suiteSheet = false
-        submit(TaskType.SUITE, if (suiteUseFace) face else null)
+        submit(TaskType.SUITE, null)
     }
 
     /** 自定义确认。 */
@@ -426,7 +461,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 提交一次操作。底图有两个来源，分支只在这里：
+     * - 相册成品：先用本地文件，来源记「相册」（能反查到原帖就顺手带上链接）
+     * - 帖子预览：用远程候选地址，来源记平台 + 第几张
+     */
     private fun submit(type: TaskType, face: FaceSource?) {
+        albumTarget?.let { item ->
+            submitFromAlbum(type, face, item)
+            return
+        }
+
         val index = previewIndex ?: return
         val post = (state as? UiState.Loaded)?.post ?: return
         val image = post.images.getOrNull(index) ?: return
@@ -443,11 +488,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 else -> ""
             },
             aspect = aspect,
-            suitePortrait = if (type == TaskType.SUITE) suitePortrait else 0,
-            suiteScene = if (type == TaskType.SUITE) suiteScene else 0,
+            suiteCount = if (type == TaskType.SUITE) suiteCount else 1,
             // 来源只在这一刻是确定的：预览页知道帖子和第几张图
             origin = Origin(
-                platform = post.platform,
+                platform = post.platform.name,
                 sourceUrl = post.sourceUrl,
                 postId = post.postId,
                 title = post.title,
@@ -457,13 +501,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ),
         )
 
+        launchTask(type, request, "index" to index)
+    }
+
+    /**
+     * 相册成品 → 底图。
+     *
+     * 重绘从相册来会多花一次反推（相册图没有文本，[TaskRunner] 会顺手补一次），
+     * 这是设计上的代价，不是遗漏：反推文本是重绘唯一的内容来源。
+     */
+    private fun submitFromAlbum(type: TaskType, face: FaceSource?, item: AlbumItem) {
+        if (!container.images.exists(item.imageName)) {
+            actionError = "这张图已经被相册清理了，换一张"
+            return
+        }
+
+        val upstream = upstreamOf(item)
+        val request = WorkRequest(
+            type = type,
+            source = ImageInput.Local(item.imageName),
+            face = face,
+            prompt = when (type) {
+                TaskType.CUSTOM -> customPrompt
+                TaskType.REDRAW -> albumPrompt.orEmpty()
+                else -> ""
+            },
+            aspect = aspect,
+            suiteCount = if (type == TaskType.SUITE) suiteCount else 1,
+            origin = Origin(
+                platform = Origin.PLATFORM_ALBUM,
+                sourceUrl = upstream?.sourceUrl.orEmpty(),
+                postId = "album:" + item.id,
+                title = upstream?.postTitle,
+                author = upstream?.postAuthor,
+                imageIndex = 0,
+            ),
+        )
+
+        launchTask(type, request, "album" to item.id)
+    }
+
+    private fun launchTask(type: TaskType, request: WorkRequest, vararg logFields: Pair<String, Any?>) {
         container.taskRunner.submit(request)
         logger.info(
             LogStage.HANDOFF, "已提交任务",
-            "type" to type.key, "index" to index,
-            "face" to (face?.tag ?: "-"),
+            "type" to type.key, *logFields,
+            "face" to (request.face?.tag ?: "-"),
         )
+        // 收尾统一在这里：无论从预览还是从相册发起，提交完都要回到相册等结果
         previewIndex = null
+        albumTarget = null
+        albumActionSheet = false
+        albumPreview = null
+        albumPrompt = null
         banner = "${type.label}已提交，完成后在相册里看"
         tab = Tab.ALBUM
     }
@@ -519,6 +609,101 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteAlbumItem(id: String) {
         viewModelScope.launch { container.album.delete(id) }
     }
+
+    // ---------------------------------------------------------------- 相册里接着做
+
+    fun openAlbumPreview(item: AlbumItem) {
+        albumPreview = item
+        albumPrompt = null
+        actionError = null
+    }
+
+    fun closeAlbumPreview() {
+        albumPreview = null
+        albumTarget = null
+        albumActionSheet = false
+        albumPrompt = null
+        actionError = null
+    }
+
+    /**
+     * 相册图 → 底图，弹出「再做一次」。
+     *
+     * 校验放在这里而不是提交时：图可能已经被相册淘汰（超上限会连文件一起删），
+     * 让用户挑完操作才告诉他"图没了"很浪费。
+     */
+    fun openAlbumActions() {
+        val item = albumPreview ?: return
+        if (!container.images.exists(item.imageName)) {
+            actionError = "这张图已经被相册清理了，换一张"
+            return
+        }
+        albumTarget = item
+        albumActionSheet = true
+        actionError = null
+    }
+
+    fun dismissAlbumActions() {
+        albumActionSheet = false
+        albumTarget = null
+    }
+
+    /**
+     * 相册图反推。
+     *
+     * 产出是一段文本，可以复制，也可以直接带去自定义当新画面的词。
+     * 同样写一条使用记录——记的是"我对这张图做过什么"，相册也要有账。
+     */
+    fun analyzeAlbum() {
+        val item = albumPreview ?: return
+        if (albumAnalyzing) return
+
+        albumAnalyzing = true
+        albumPrompt = null
+        actionError = null
+
+        viewModelScope.launch {
+            val dataUrl = container.images.dataUrlScaled(item.imageName)
+            if (dataUrl == null) {
+                albumAnalyzing = false
+                actionError = "这张图读不出来了"
+                return@launch
+            }
+
+            val profile = container.settings.current().analyzeProfile
+            runCatching { container.analyzeClient.analyze(dataUrl, profile) }
+                .onSuccess { text ->
+                    albumPrompt = text
+                    logger.info(LogStage.HANDOFF, "相册反推完成", "chars" to text.length)
+                    container.usage.record(
+                        UsageRecord(
+                            id = "",
+                            createdAt = System.currentTimeMillis(),
+                            platform = Origin.PLATFORM_ALBUM,
+                            sourceUrl = upstreamOf(item)?.sourceUrl.orEmpty(),
+                            postId = "album:" + item.id,
+                            imageIndex = 0,
+                            action = UsageRecord.ACTION_ANALYZE,
+                            faceKind = UsageRecord.FACE_NONE,
+                            status = UsageStatus.DONE,
+                            promptText = text,
+                        ),
+                    )
+                }
+                .onFailure { actionError = it.message ?: "反推失败" }
+            albumAnalyzing = false
+        }
+    }
+
+    /** 反推文本带去自定义面板继续改词。 */
+    fun useAlbumPromptForCustom() {
+        customPrompt = albumPrompt.orEmpty()
+        albumActionSheet = false
+        customSheet = true
+    }
+
+    /** 这张成品图上一次是从哪来的（用于记录里的「原帖」）。 */
+    private fun upstreamOf(item: AlbumItem): UsageRecord? = container.usage.byResultName(item.imageName)
 
     // ---------------------------------------------------------------- 使用记录
 

@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,8 +25,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as listItems
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,9 +47,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import com.shiying.app.core.Origin
 import com.shiying.app.data.store.AlbumItem
 import com.shiying.app.data.store.GenerateTask
 import com.shiying.app.data.store.TaskStatus
+import com.shiying.app.data.store.TaskType
 import com.shiying.app.data.store.UsageRecord
 import com.shiying.app.ui.theme.Ink
 import java.text.SimpleDateFormat
@@ -70,7 +77,6 @@ fun AlbumScreen(
     usage: List<UsageRecord>,
 ) {
     var segment by remember { mutableStateOf(AlbumSegment.WORKS) }
-    var preview by remember { mutableStateOf<AlbumItem?>(null) }
     var viewingRecord by remember { mutableStateOf<UsageRecord?>(null) }
     // 清空记录不可恢复（图删了能重生成，记录删了就没了），所以做成两步：先问、再确认
     var clearArmed by remember { mutableStateOf(false) }
@@ -135,7 +141,7 @@ fun AlbumScreen(
                 vm = vm,
                 albumItems = items,
                 tasks = tasks,
-                onOpen = { preview = it },
+                onOpen = vm::openAlbumPreview,
             )
 
             AlbumSegment.RECORDS -> RecordsPane(
@@ -146,13 +152,12 @@ fun AlbumScreen(
         }
     }
 
-    preview?.let { item ->
+    vm.albumPreview?.let { item ->
         AlbumPreview(
             vm = vm,
             item = item,
             // 图的出身：同一张图可能被多次引用，取最近一条记录即可
             source = usage.firstOrNull { item.imageName in it.resultNames },
-            onDismiss = { preview = null },
         )
     }
 
@@ -225,7 +230,7 @@ private fun WorksPane(
         if (albumItems.isEmpty() && active.isEmpty()) {
             EmptyState(
                 title = "相册是空的",
-                hint = "提取一张图，试试反推、换脸或拍一套",
+                hint = "提取一张图，试试反推、换脸或配图",
             )
             return@Column
         }
@@ -285,7 +290,7 @@ private fun RecordsPane(
     if (records.isEmpty()) {
         EmptyState(
             title = "还没有使用记录",
-            hint = "在帖子图上做过换脸、重绘、反推或拍一套，这里就会留下一条",
+            hint = "在帖子图上做过换脸、重绘、反推或配图，这里就会留下一条",
         )
         return
     }
@@ -344,8 +349,10 @@ private fun RecordRow(
         Text(
             buildString {
                 append("来自 ").append(platformLabel(record.platform))
-                append(" 第 ").append(record.imageIndex + 1).append(" 张")
-                record.postAuthor?.let { append(" · @").append(it) }
+                if (record.platform != Origin.PLATFORM_ALBUM) {
+                    append(" 第 ").append(record.imageIndex + 1).append(" 张")
+                    record.postAuthor?.let { append(" · @").append(it) }
+                }
             },
             style = MaterialTheme.typography.bodySmall,
             color = Ink.TextSecondary,
@@ -372,11 +379,17 @@ private fun RecordRow(
         Spacer(Modifier.height(11.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            // 主操作是复制而不是直接打开：小红书链接带 xsec_token，过一段时间必然失效
-            GhostButton("复制链接", onClick = {
-                copyText(context, record.sourceUrl)
-                vm.showBanner("链接已复制")
-            })
+            // 主操作是复制而不是直接打开：小红书链接带 xsec_token，过一段时间必然失效。
+            // 相册二次创作可能查不到上游链接，那种情况就不给这颗按钮，别摆一个点了没反应的
+            if (record.sourceUrl.isNotBlank()) {
+                GhostButton(
+                    text = if (record.platform == Origin.PLATFORM_ALBUM) "复制原帖" else "复制链接",
+                    onClick = {
+                        copyText(context, record.sourceUrl)
+                        vm.showBanner("链接已复制")
+                    },
+                )
+            }
             if (hasResult) {
                 GhostButton("看结果", onClick = { onViewResult(record) })
             }
@@ -391,15 +404,18 @@ private fun AlbumPreview(
     vm: AppViewModel,
     item: AlbumItem,
     source: UsageRecord?,
-    onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val file = vm.imageFile(item.imageName)
+
+    // 返回键先关预览，而不是退出 App
+    androidx.activity.compose.BackHandler { vm.closeAlbumPreview() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Ink.Base)
-            .clickable(onClick = onDismiss),
+            .clickable(onClick = vm::closeAlbumPreview),
     ) {
         Column(
             modifier = Modifier
@@ -411,7 +427,7 @@ private fun AlbumPreview(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
+                        .clickable(onClick = vm::closeAlbumPreview),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("✕", fontSize = 17.sp, color = Ink.TextSecondary)
@@ -444,25 +460,127 @@ private fun AlbumPreview(
                     sourceLine(it),
                     style = MaterialTheme.typography.bodySmall,
                     color = Ink.TextTertiary,
-                    modifier = Modifier.padding(bottom = 10.dp),
+                    modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                GhostButton(
-                    text = "存到系统相册",
-                    onClick = { vm.saveAlbumItemToGallery(item) },
-                    modifier = Modifier.weight(1f),
-                    tint = Ink.TextPrimary,
+            if (vm.albumAnalyzing) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Ink.Blue,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("反推中…", style = MaterialTheme.typography.bodySmall, color = Ink.TextSecondary)
+                }
+            }
+
+            vm.albumPrompt?.let { text ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Ink.Surface)
+                        .padding(12.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        MicroLabel("反推结果")
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "复制",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Ink.Blue,
+                            modifier = Modifier
+                                .clickable { copyText(context, text); vm.showBanner("提示词已复制") }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                        Text(
+                            "改词生成",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Ink.Blue,
+                            modifier = Modifier
+                                .clickable { vm.useAlbumPromptForCustom() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Box(modifier = Modifier.heightIn(max = 132.dp).verticalScroll(rememberScrollState())) {
+                        Text(text, style = MaterialTheme.typography.bodySmall, color = Ink.TextSecondary)
+                    }
+                }
+            }
+
+            vm.actionError?.let {
+                InlineError(it)
+                Spacer(Modifier.height(8.dp))
+            }
+
+            // 展开态直接给动作，不再套一层弹窗：这张图现在最该做的事就是"接着做"，
+            // 多一层面板等于多点一次，还多一个要关的窗口
+            if (vm.albumActionSheet) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ActionPill("换脸", primary = true) { vm.requestAction(TaskType.FACESWAP) }
+                    ActionPill("重绘") { vm.requestAction(TaskType.REDRAW) }
+                    ActionPill("配图") { vm.requestAction(TaskType.SUITE) }
+                    ActionPill("自定义") { vm.requestAction(TaskType.CUSTOM) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "重绘会先反推一次拿提示词，比换脸多一步。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Ink.TextTertiary,
+                    modifier = Modifier.padding(bottom = 8.dp),
                 )
                 GhostButton(
-                    text = "删除",
-                    onClick = {
-                        vm.deleteAlbumItem(item.id)
-                        onDismiss()
-                    },
-                    tint = Ink.Coral,
+                    text = "收起",
+                    onClick = vm::dismissAlbumActions,
+                    modifier = Modifier.fillMaxWidth(),
                 )
+            } else {
+                // 成品不该是终点，而是下一轮的底图
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GhostButton(
+                        text = "再做一次",
+                        onClick = vm::openAlbumActions,
+                        modifier = Modifier.weight(1f),
+                        tint = Ink.Blue,
+                    )
+                    GhostButton(
+                        text = "存到系统相册",
+                        onClick = { vm.saveAlbumItemToGallery(item) },
+                        modifier = Modifier.weight(1f),
+                        tint = Ink.TextPrimary,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GhostButton(
+                        text = if (vm.albumAnalyzing) "反推中…" else "反推这张",
+                        onClick = vm::analyzeAlbum,
+                        modifier = Modifier.weight(1f),
+                        enabled = !vm.albumAnalyzing,
+                        tint = Ink.TextPrimary,
+                    )
+                    GhostButton(
+                        text = "删除",
+                        onClick = {
+                            vm.deleteAlbumItem(item.id)
+                            vm.closeAlbumPreview()
+                        },
+                        modifier = Modifier.weight(1f),
+                        tint = Ink.Coral,
+                    )
+                }
             }
         }
     }
@@ -472,7 +590,9 @@ private fun AlbumPreview(
 
 private fun sourceLine(record: UsageRecord): String = buildString {
     append("来自 ").append(platformLabel(record.platform))
-    append(" 第 ").append(record.imageIndex + 1).append(" 张")
+    if (record.platform != Origin.PLATFORM_ALBUM) {
+        append(" 第 ").append(record.imageIndex + 1).append(" 张")
+    }
     when (record.faceKind) {
         UsageRecord.FACE_CARD -> record.cardName?.let { append(" · 用卡 ").append(it) }
         UsageRecord.FACE_PHOTO -> append(" · 用临时照片")
@@ -491,6 +611,7 @@ private fun cardText(record: UsageRecord, alive: Boolean): String = when (record
 private fun platformLabel(platform: String): String = when (platform) {
     "XIAOHONGSHU" -> "小红书"
     "INSTAGRAM" -> "Instagram"
+    Origin.PLATFORM_ALBUM -> "相册"
     else -> "网页"
 }
 
@@ -506,7 +627,7 @@ private fun copyText(context: Context, text: String) {
 private fun taskLabel(key: String?): String = when (key) {
     "faceswap" -> "换脸"
     "redraw" -> "重绘"
-    "suite" -> "拍一套"
+    "suite" -> "配图"
     "personCard" -> "人物卡"
     "custom" -> "自定义"
     "analyze" -> "反推"

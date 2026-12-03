@@ -21,7 +21,8 @@ import java.io.File
 enum class TaskType(val key: String, val label: String) {
     FACESWAP("faceswap", "换脸"),
     REDRAW("redraw", "重绘"),
-    SUITE("suite", "拍一套"),
+    /** 显示名从「拍一套」改成「配图」：它现在就只出生活配图，名字要跟作用对齐。 */
+    SUITE("suite", "配图"),
     PERSON_CARD("personCard", "人物卡"),
     CUSTOM("custom", "自定义"),
     ;
@@ -140,12 +141,18 @@ class TaskStore(
         }
     }
 
-    suspend fun complete(id: String, resultNames: List<String>) {
+    /**
+     * 标记完成。
+     *
+     * [note] 用于"部分成功"：配图是逐张生成、逐张保存的，3 张里坏了 1 张时
+     * 前 2 张已经进相册了，如果这里报失败，用户会以为一张都没出。
+     */
+    suspend fun complete(id: String, resultNames: List<String>, note: String? = null) {
         update(id) {
             it.copy(
                 status = TaskStatus.DONE,
                 progress = 100,
-                statusText = "完成",
+                statusText = note ?: "完成",
                 resultNames = resultNames,
                 error = null,
                 updatedAt = now(),
