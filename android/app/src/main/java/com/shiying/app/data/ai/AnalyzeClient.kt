@@ -110,9 +110,16 @@ class AnalyzeClient(
                 throw AnalyzeException(explainHttpError(resp.code, text))
             }
 
+            val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+
+            // 与生图那边同理：错误也可能挂在 HTTP 200 上，不识别就变成"模型返回为空"
+            root?.errorMessage()?.let { message ->
+                logger.error(LogStage.AI, "反推返回错误对象", "cost" to "${cost}ms", "body" to text.take(200))
+                throw AnalyzeException(message)
+            }
+
             val prompt = runCatching {
-                json.parseToJsonElement(text)
-                    .jsonObject["choices"]?.jsonArray?.firstOrNull()
+                root?.get("choices")?.jsonArray?.firstOrNull()
                     ?.jsonObject?.get("message")
                     ?.jsonObject?.get("content")
                     ?.jsonPrimitive?.content
@@ -139,6 +146,20 @@ class AnalyzeClient(
         429 -> "请求太频繁，被限流了，等一会儿再试"
         in 500..599 -> "服务商那边出错了（HTTP $code），稍后重试"
         else -> "请求失败（HTTP $code）：${body.take(120)}"
+    }
+
+    /** 顶层 `error` 字段 → 能给人看的一句话。 */
+    private fun kotlinx.serialization.json.JsonObject.errorMessage(): String? {
+        val err = this["error"] ?: return null
+        val detail = (err as? kotlinx.serialization.json.JsonObject)
+            ?.let { (it["message"] as? kotlinx.serialization.json.JsonPrimitive)?.content }
+            ?: (err as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+        return when {
+            detail.isNullOrBlank() -> "反推失败：服务端返回了错误对象，详情见日志"
+            detail.contains("api key", ignoreCase = true) || detail.contains("unauthorized", ignoreCase = true) ->
+                "反推 API Key 无效或已过期，去设置里换一把（服务端原话：$detail）"
+            else -> "反推失败：$detail"
+        }
     }
 
     private companion object {
